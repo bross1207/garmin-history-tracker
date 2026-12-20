@@ -8,7 +8,7 @@ computer, and charts it.
 ![Trends](/assets/g1.png)
 ![Activities](/assets/g3.png)
 ![Training](/assets/g4.png)
-
+![Route Stats](/assets/route-stat.png)
 ## Download
 
 **[Download for macOS](https://github.com/bross1207/garmin-history-tracker/releases/latest)**
