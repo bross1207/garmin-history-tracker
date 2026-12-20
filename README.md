@@ -81,13 +81,60 @@ the one-time setup). The version in the file name comes from `Cargo.toml`.
 - **Training**: weekly hours, distance or training load stacked by sport;
   this week against the previous four; year totals per sport; VO2 max.
 - **Activities**: every activity, filterable by sport and text. Click a row
-  for its details.
+  for its details; double-click it, or press **View ride**, for the
+  [ride view](#ride-view).
 - **Sync**: key status, what is stored, history downloads, and the sync log.
 
 "Than usual" on the Overview compares the last 7 days with the 28 days
 before them. Green means the change is in the direction generally considered
 better (lower resting heart rate, higher HRV), amber the other way. It is a
 description of your numbers, not medical advice.
+
+## Ride view
+
+Opens one activity's recording: the route on the left, charts on the right.
+
+- **Route.** Drawn from the recorded positions, north up, with a scale bar
+  and start and finish marked. **Color by** paints it with any recorded
+  measure (speed, heart rate, elevation, grade, breathing, power), blue for
+  low through red for high.
+- **Charts.** Elevation, speed, heart rate, breathing rate, power, cadence
+  and temperature, whichever the activity recorded, along distance or
+  time. Drag to pan, scroll or pinch to zoom, double-click to reset; all
+  charts move together.
+- **Linked.** Point anywhere on the route or on a chart and the same moment
+  is marked on all of them, with its values listed in the corner of the route.
+- **Summary.** Distance, moving and elapsed time, speeds, climbing, steepest
+  grade, average and highest heart rate and breathing rate, power and work.
+- **Indoor activities** have no positions, so they show the charts only.
+
+The first time you open a ride, the app downloads that activity's original
+file from Garmin (FIT format, usually under 200 KB) and stores it in the
+database; after that it opens from disk. **Download again** replaces the
+stored copy.
+
+There are no map tiles behind the route. That keeps where you ride on your
+own computer: no map service is ever asked for the area around your home.
+
+### Estimated power
+
+A ride recorded with a power meter shows the measured watts. Without one,
+the app estimates power at every point from what it takes to move you and
+the bike at the recorded speed: climbing (weight and slope), rolling
+resistance, air resistance, and speeding up. **Settings**, under the
+summary, holds what the estimate assumes:
+
+| Setting | Default | Notes |
+|---|---|---|
+| Rider weight | your latest Garmin weigh-in, else 75 kg | |
+| Bike weight | 9 kg | |
+| Position | Hoods (drag area 0.32 m²) | Drops 0.28, Upright 0.40, or type a value |
+| Surface | Smooth road (0.005) | Rough road 0.007, Gravel 0.010 |
+
+It is an estimate, not a measurement. The file says nothing about wind,
+drafting or braking, so the number is close on climbs, where gravity does
+most of the work, and rough on fast flat roads. Use it to compare your own
+rides on the same roads. Everything labelled "Est." comes from it.
 
 ## Your data
 
@@ -103,6 +150,7 @@ Everything is stored in one SQLite file:
 | `activities` | activity | `type_key`, `distance_m`, `duration_s`, `avg_hr`, `training_load` |
 | `weight` | weigh-in day | `kg`, `bmi` |
 | `raw` | response item | the JSON exactly as Garmin sent it |
+| `activity_files` | activity you opened | `fit`: the original recording, as downloaded |
 
 You can query it directly:
 
@@ -136,7 +184,8 @@ An app opened from Finder does not see variables set in your shell.
 
 ## Trying it without your account
 
-`tools/mock_garmin.py` is a stand-in for Garmin's API with made-up data:
+`tools/mock_garmin.py` is a stand-in for Garmin's API with made-up data,
+including an invented route and recording for every activity:
 
     python3 tools/mock_garmin.py
     GARMIN_PERSONAL_API_BASE_URL=http://127.0.0.1:8765 GARMIN_PERSONAL_API_KEY=mock \
@@ -154,12 +203,19 @@ An app opened from Finder does not see variables set in your shell.
 | `src/db.rs` | SQLite storage. |
 | `src/model.rs` | The row types (one per table). |
 | `src/stats.rs` | Averages, weekly totals, comparisons. |
+| `src/fit.rs` | Reads an activity's FIT file into a track of points. |
+| `src/ride.rs` | Per-ride summary, slope, and the power estimate. |
+| `src/ride_loader.rs` | Gets an activity's file: from the database, else from Garmin. |
+| `src/ride_view.rs` | The ride view: route and charts. |
 | `src/axis.rs` | Date and number spacing for chart axes. |
 | `src/units.rs` | Miles/kilometers and other display formatting. |
 
 ## Ideas to extend
 
-- Download the .FIT file of an activity and chart heart rate over the ride
+- Map tiles behind the route (an opt-in setting, since it tells a map
+  service where you ride)
+- Laps and climbs marked on the ride charts
+- Compare two rides on the same route
 - Heart-rate zone time per week, using your own zones
 - Export a monthly summary
 - A command-line sync for running on a schedule without the window

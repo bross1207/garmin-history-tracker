@@ -13,11 +13,14 @@ generated from the date, so every run returns the same history.
 """
 
 import base64
+import io
 import json
 import math
 import random
+import struct
 import sys
 import time
+import zipfile
 from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -100,6 +103,152 @@ def activity(day, index, kind):
                     activityTrainingLoad=minutes * 0.9, moderateIntensityMinutes=int(minutes * 0.4), vigorousIntensityMinutes=2,
                     differenceBodyBattery=-int(minutes * 0.12))
     return base
+
+
+# ---------------------------------------------------------------------------
+# Recorded activity files (FIT), for the ride view
+# ---------------------------------------------------------------------------
+
+FIT_EPOCH = 631065600  # FIT timestamps count seconds from 1989-12-31 UTC
+START_LAT, START_LON = 34.9387, -82.2271  # downtown Greer; the routes are invented
+
+# name: (field number, struct format, FIT base type, scale, offset)
+FIT_FIELDS = {
+    "timestamp": (253, "I", 0x86, 1, 0),
+    "lat": (0, "i", 0x85, 2 ** 31 / 180, 0),
+    "lon": (1, "i", 0x85, 2 ** 31 / 180, 0),
+    "distance": (5, "I", 0x86, 100, 0),
+    "speed": (73, "I", 0x86, 1000, 0),         # enhanced_speed
+    "altitude": (78, "I", 0x86, 5, 500),       # enhanced_altitude
+    "heart_rate": (3, "B", 0x02, 1, 0),
+    "cadence": (4, "B", 0x02, 1, 0),
+    "power": (7, "H", 0x84, 1, 0),
+    "temperature": (13, "b", 0x01, 1, 0),
+    "breathing": (108, "H", 0x84, 100, 0),     # breaths per minute
+}
+SPORTS = {"road_biking": 2, "indoor_cycling": 2, "walking": 11, "strength_training": 10}
+
+
+def fit_crc(data):
+    table = [0x0000, 0xCC01, 0xD801, 0x1400, 0xF001, 0x3C00, 0x2800, 0xE401,
+             0xA001, 0x6C00, 0x7800, 0xB401, 0x5000, 0x9C01, 0x8801, 0x4400]
+    crc = 0
+    for byte in data:
+        for nibble in (byte & 0xF, byte >> 4):
+            tmp = table[crc & 0xF]
+            crc = ((crc >> 4) & 0x0FFF) ^ tmp ^ table[nibble]
+    return crc
+
+
+def fit_file(rows, sport):
+    """rows: dicts that all have the same keys, taken from FIT_FIELDS."""
+    names = list(rows[0])
+    data = bytearray()
+    # Local message 1 = "sport" (global 12): which sport this is.
+    data += bytes([0x41, 0, 0]) + struct.pack("<H", 12) + bytes([1, 0, 1, 0x00])
+    data += bytes([0x01, sport])
+    # Local message 0 = "record" (global 20): one per second.
+    data += bytes([0x40, 0, 0]) + struct.pack("<H", 20) + bytes([len(names)])
+    for name in names:
+        number, fmt, base, _, _ = FIT_FIELDS[name]
+        data += bytes([number, struct.calcsize(fmt), base])
+    for row in rows:
+        data.append(0x00)
+        for name in names:
+            _, fmt, _, scale, offset = FIT_FIELDS[name]
+            data += struct.pack("<" + fmt, round((row[name] + offset) * scale))
+    header = bytes([14, 0x20]) + struct.pack("<HI", 2140, len(data)) + b".FIT"
+    header += struct.pack("<H", fit_crc(header))
+    body = header + bytes(data)
+    return body + struct.pack("<H", fit_crc(body))
+
+
+def recording(act, day, index):
+    """Second-by-second data that adds up to the activity's summary."""
+    r = rng(day, f"fit{index}")
+    kind = act["activityType"]["typeKey"]
+    start = int(datetime.strptime(act["startTimeGMT"], "%Y-%m-%d %H:%M:%S").timestamp()) - FIT_EPOCH
+    seconds = int(act["duration"])
+    avg_hr, max_hr = act["averageHR"], act["maxHR"]
+    hr, breathing = avg_hr - 35, 16.0
+    rows = []
+
+    def body(effort):
+        """Heart rate and breathing follow effort with a delay."""
+        nonlocal hr, breathing
+        hr += (min(max_hr, avg_hr + effort) - hr) * 0.03 + r.uniform(-0.4, 0.4)
+        breathing += (14 + (hr - 85) * 0.27 - breathing) * 0.05 + r.uniform(-0.3, 0.3)
+        return {"heart_rate": max(50, min(max_hr, hr)), "breathing": max(8, breathing)}
+
+    if kind in ("road_biking", "walking"):
+        total, gain = act["distance"], act.get("elevationGain", 0)
+        phases = [r.uniform(0, 6.28) for _ in range(5)]
+
+        def shape(s):  # altitude profile before scaling: a few hills of different lengths
+            x = 2 * math.pi * s / total
+            return math.sin(3 * x + phases[0]) + 0.6 * math.sin(7 * x + phases[1]) + 0.25 * math.sin(17 * x + phases[2])
+
+        samples = [shape(total * i / 2000) for i in range(2001)]
+        climb = sum(max(0, b - a) for a, b in zip(samples, samples[1:]))
+        scale = gain / climb if climb else 0
+        radius = total / (2 * math.pi) * 0.9
+        flat = act["averageSpeed"] * 1.06
+        stops = {int(seconds * 0.36): 25, int(seconds * 0.71): 40} if kind == "road_biking" else {}
+        s, speed, waiting, t = 0.0, 0.0, 0, 0
+        while s < total and t < seconds * 2:
+            grade = (shape(s + 5) - shape(s - 5)) * scale / 10
+            if t in stops:
+                waiting = stops[t]
+            if waiting:
+                waiting -= 1
+                target = 0.0
+            else:
+                target = max(1.0 if kind == "walking" else 2.2, flat * (1 - 7.5 * grade)) + r.uniform(-0.25, 0.25)
+            speed += (target - speed) * (0.5 if target == 0 else 0.12)
+            speed = max(0.0, speed)
+            s += speed
+            angle = 2 * math.pi * s / total
+            wobble = 1 + 0.22 * math.sin(2 * angle + phases[3]) + 0.10 * math.sin(5 * angle + phases[4])
+            north = radius * wobble * (math.cos(angle) - 1)
+            east = radius * wobble * math.sin(angle)
+            effort = grade * 420 + (speed - flat) * 2.0 - (25 if speed < 1 else 0)
+            rows.append({
+                "timestamp": start + t,
+                "lat": START_LAT + north / 111_320,
+                "lon": START_LON + east / (111_320 * math.cos(math.radians(START_LAT))),
+                "distance": s, "speed": speed, "altitude": 285 + shape(s) * scale,
+                **body(effort), "temperature": 17 + t / 1500,
+            })
+            t += 1
+    elif kind == "indoor_cycling":
+        s, watts = 0.0, act.get("avgPower", 150)
+        for t in range(seconds):
+            interval = 1.25 if (t // 240) % 2 else 0.85   # four minutes on, four easier
+            power = max(0, watts * interval + r.uniform(-12, 12))
+            speed = 8.0 * interval ** 0.4
+            s += speed
+            rows.append({"timestamp": start + t, "distance": s, "speed": speed, **body((interval - 1) * 60),
+                         "cadence": 84 * interval ** 0.3 + r.uniform(-2, 2), "power": power, "temperature": 21})
+    else:
+        for t in range(seconds):
+            rows.append({"timestamp": start + t, **body(18 * math.sin(t / 55)), "temperature": 21})
+    return fit_file(rows, SPORTS.get(kind, 0))
+
+
+def activity_download(activity_id):
+    """The ZIP Garmin's download endpoint returns: one .fit file inside."""
+    try:
+        day = datetime.strptime(str(activity_id // 100), "%Y%m%d").date()
+    except ValueError:
+        return None
+    index, kinds = activity_id % 100, rides_on(day)
+    if index >= len(kinds):
+        return None
+    fit = recording(activity(day, index, kinds[index]), day, index)
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(f"{activity_id}_ACTIVITY.fit", fit)
+    return archive.getvalue()
 
 
 def load_on(day):
@@ -198,7 +347,10 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def reply(self, status, body, content_type="application/json"):
-        data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+        if isinstance(body, bytes):
+            data = body
+        else:
+            data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
@@ -246,6 +398,11 @@ class Handler(BaseHTTPRequestHandler):
                 found.sort(key=lambda item: item["startTimeLocal"], reverse=True)
                 start, limit = int(query.get("start", 0)), min(int(query.get("limit", 99)), PAGE_CAP)
                 return self.reply(200, found[start:start + limit])
+            if url.path.startswith("/download-service/files/activity/"):
+                archive = activity_download(int(parts[-1]))
+                if archive is None:
+                    return self.reply(404, {"message": "no such activity"})
+                return self.reply(200, archive, "application/zip")
         except (KeyError, ValueError) as error:
             return self.reply(400, {"message": str(error)})
         self.reply(404, {"message": "not found"})
