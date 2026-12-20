@@ -9,6 +9,32 @@ computer, and charts it.
 ![Activities](/assets/g3.png)
 ![Training](/assets/g4.png)
 
+## Download
+
+**[Download for macOS](https://github.com/bross1207/garmin-history-tracker/releases/latest)**
+(Apple silicon, macOS 11 or newer)
+
+1. Get `Garmin-Dash-<version>.dmg` from the
+   [latest release](https://github.com/bross1207/garmin-history-tracker/releases/latest),
+   open it and drag Garmin Dash into Applications.
+2. Create your own Garmin key and save it, as described under
+   [Setup](#setup) (steps 1 and 2).
+3. Start Garmin Dash from Launchpad or Spotlight.
+
+The app is signed with a Developer ID and notarized by Apple, so it opens
+with the usual "downloaded from the internet" prompt and nothing more.
+
+**The download contains no Garmin account, key or data.** It shows only
+your own data, fetched with a key you create in your own Garmin account.
+Until that key is saved in `~/.garmin-dash/api-key` the app has nothing to
+show; the Sync tab says whether it found the key. To look around first
+without an account, see
+[Trying it without your account](#trying-it-without-your-account), which
+runs from source.
+
+There is no download for Intel Macs, Windows or Linux. On those, build it
+from source (step 3 of Setup).
+
 ## Setup
 
 1. In Garmin Connect on the web, open Settings, then Personal API Key, and
@@ -18,7 +44,8 @@ computer, and charts it.
        mkdir -p ~/.garmin-dash && chmod 700 ~/.garmin-dash
        pbpaste > ~/.garmin-dash/api-key && chmod 600 ~/.garmin-dash/api-key
 
-3. Run the app:
+3. Start the app. If you downloaded it, open Garmin Dash. To run it from
+   source instead (needs [Rust](https://rustup.rs)):
 
        cargo run --release
 
