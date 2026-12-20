@@ -788,6 +788,10 @@ impl DashApp {
         let row_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
         let mut clicked: Option<i64> = None;
         let this_year = self.today().year();
+        // Text can normally be selected with the mouse, which makes each piece
+        // of text claim the pointer: rows would only highlight and take clicks
+        // in the gaps between words. Turn that off so the whole row responds.
+        ui.style_mut().interaction.selectable_labels = false;
         TableBuilder::new(ui)
             .striped(true)
             .sense(egui::Sense::click())

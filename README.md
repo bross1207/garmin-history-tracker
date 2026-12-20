@@ -32,9 +32,15 @@ Garmin rejects the key, create a new one and save it to the same file.
 
     bash scripts/bundle-macos.sh             # builds target/release/bundle/Garmin Dash.app
     bash scripts/bundle-macos.sh --install   # also copies it into /Applications
+    bash scripts/bundle-macos.sh --release   # also signs, notarizes and packs it as Garmin-Dash-<version>.dmg
 
 The result is a normal macOS app with its own icon. Run the script again
 after changing the code to rebuild it.
+
+`--release` is for publishing: it produces a disk image anyone can download
+and open without a Gatekeeper warning. It needs an Apple Developer ID
+certificate and the signing script in `~/dev/app_signing` (its README has
+the one-time setup). The version in the file name comes from `Cargo.toml`.
 
 ## Tabs
 
