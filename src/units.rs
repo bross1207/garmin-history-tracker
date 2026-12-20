@@ -51,6 +51,48 @@ impl Units {
         }
     }
 
+    pub fn speed_unit(self) -> &'static str {
+        match self {
+            Units::Imperial => "mph",
+            Units::Metric => "km/h",
+        }
+    }
+
+    pub fn speed_value(self, meters_per_second: f64) -> f64 {
+        match self {
+            Units::Imperial => meters_per_second * 2.236_936,
+            Units::Metric => meters_per_second * 3.6,
+        }
+    }
+
+    pub fn elevation_unit(self) -> &'static str {
+        match self {
+            Units::Imperial => "ft",
+            Units::Metric => "m",
+        }
+    }
+
+    pub fn elevation_value(self, meters: f64) -> f64 {
+        match self {
+            Units::Imperial => meters * 3.280_84,
+            Units::Metric => meters,
+        }
+    }
+
+    pub fn temperature_unit(self) -> &'static str {
+        match self {
+            Units::Imperial => "°F",
+            Units::Metric => "°C",
+        }
+    }
+
+    pub fn temperature_value(self, celsius: f64) -> f64 {
+        match self {
+            Units::Imperial => celsius * 9.0 / 5.0 + 32.0,
+            Units::Metric => celsius,
+        }
+    }
+
     pub fn elevation(self, meters: f64) -> String {
         match self {
             Units::Imperial => format!("{} ft", thousands((meters * 3.280_84).round() as i64)),

@@ -3,7 +3,8 @@
 //! * Overview: where you stand today against your own recent baseline.
 //! * Trends: one chart per health measure on a shared date axis.
 //! * Training: weekly volume by sport, year-to-date totals, VO2 max.
-//! * Activities: every recorded activity, filterable, with details.
+//! * Activities: every recorded activity, filterable, with details, and
+//!   for each one a ride view: its route and second-by-second charts.
 //! * Sync: connection status, what is stored, and history downloads.
 
 use std::path::PathBuf;
@@ -21,6 +22,9 @@ use crate::api;
 use crate::axis;
 use crate::db::{Coverage, Db};
 use crate::model::{Activity, Day, Hrv, Sleep, Sport, Weight};
+use crate::ride::{self, PowerModel, Ride};
+use crate::ride_loader::{self, Loaded};
+use crate::ride_view::{self, RidePrefs};
 use crate::stats::{self, Point};
 use crate::sync::{self, Range, Summary, SyncEvent, Wake};
 use crate::units::{clock, hours_minutes, thousands, type_label, Units};
@@ -72,7 +76,21 @@ struct Data {
     activities: Vec<Activity>,
     weights: Vec<Weight>,
     coverage: Vec<Coverage>,
+    /// Recorded activity files stored: how many, and their size in bytes.
+    ride_files: (i64, i64),
     last_sync_unix: Option<i64>,
+}
+
+/// The activity open in the ride view.
+struct OpenRide {
+    activity_id: i64,
+    status: RideStatus,
+}
+
+enum RideStatus {
+    Loading,
+    Ready(Box<Ride>),
+    Failed(String),
 }
 
 struct SyncState {
@@ -105,6 +123,13 @@ pub struct DashApp {
     activity_filter: String,
     activity_sport: Option<Sport>,
     selected_activity: Option<i64>,
+
+    ride: Option<OpenRide>,
+    ride_prefs: RidePrefs,
+    /// Rider and bike, for estimating power on rides without a meter.
+    power_model: PowerModel,
+    ride_events: Receiver<Loaded>,
+    ride_events_tx: Sender<Loaded>,
 }
 
 fn day_number(date: NaiveDate) -> f64 {
@@ -124,6 +149,7 @@ impl DashApp {
         let ctx = cc.egui_ctx.clone();
         let wake: Wake = Arc::new(move || ctx.request_repaint());
         let (events_tx, events) = mpsc::channel();
+        let (ride_events_tx, ride_events) = mpsc::channel();
         let mut app = DashApp {
             db: Db::open(&db_path),
             db_path,
@@ -149,8 +175,14 @@ impl DashApp {
             activity_filter: String::new(),
             activity_sport: None,
             selected_activity: None,
+            ride: None,
+            ride_prefs: RidePrefs::default(),
+            power_model: PowerModel::default(),
+            ride_events,
+            ride_events_tx,
         };
         app.reload();
+        app.power_model = app.stored_power_model();
         if app.key.is_ok() {
             app.start_sync(Range::Recent);
         } else {
@@ -169,6 +201,7 @@ impl DashApp {
             activities: db.load().unwrap_or_default(),
             weights: db.load().unwrap_or_default(),
             coverage: db.coverage().unwrap_or_default(),
+            ride_files: db.activity_file_totals().unwrap_or_default(),
             last_sync_unix: db.meta("last_sync_unix").ok().flatten().and_then(|v| v.parse().ok()),
         };
         let chosen = db.meta("units").ok().flatten();
@@ -177,6 +210,42 @@ impl DashApp {
             Some("imperial") => Units::Imperial,
             _ => Units::from_garmin(db.meta("measurement_system").ok().flatten().as_deref()),
         };
+    }
+
+    /// The saved power settings. The rider's weight defaults to the latest
+    /// weigh-in from Garmin until it is changed by hand.
+    fn stored_power_model(&self) -> PowerModel {
+        let mut model = PowerModel::default();
+        if let Some(kg) = self.data.weights.iter().rev().find_map(|w| w.kg) {
+            model.rider_kg = kg;
+        }
+        let Ok(db) = &self.db else { return model };
+        let stored = |key: &str| db.meta(key).ok().flatten().and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0);
+        model.rider_kg = stored("power_rider_kg").unwrap_or(model.rider_kg);
+        model.bike_kg = stored("power_bike_kg").unwrap_or(model.bike_kg);
+        model.cda = stored("power_cda").unwrap_or(model.cda);
+        model.crr = stored("power_crr").unwrap_or(model.crr);
+        model
+    }
+
+    fn save_power_model(&self) {
+        let Ok(db) = &self.db else { return };
+        let model = &self.power_model;
+        for (key, value) in [
+            ("power_rider_kg", model.rider_kg),
+            ("power_bike_kg", model.bike_kg),
+            ("power_cda", model.cda),
+            ("power_crr", model.crr),
+        ] {
+            let _ = db.set_meta(key, &format!("{value:.4}"));
+        }
+    }
+
+    /// Opens the ride view for an activity and starts getting its file.
+    fn open_ride(&mut self, activity_id: i64, fresh: bool) {
+        self.ride = Some(OpenRide { activity_id, status: RideStatus::Loading });
+        self.ride_prefs.hover = None;
+        ride_loader::spawn(self.db_path.clone(), activity_id, fresh, self.ride_events_tx.clone(), self.wake.clone());
     }
 
     fn set_units(&mut self, units: Units) {
@@ -206,6 +275,22 @@ impl DashApp {
     }
 
     fn receive(&mut self) {
+        let loaded: Vec<Loaded> = self.ride_events.try_iter().collect();
+        for Loaded { activity_id, result } in loaded {
+            // A file that arrives after the view moved on is still stored; just not shown.
+            if let Some(open) = &mut self.ride
+                && open.activity_id == activity_id
+            {
+                open.status = match result {
+                    Ok(track) => RideStatus::Ready(Box::new(ride::analyse(track, &self.power_model))),
+                    Err(message) => RideStatus::Failed(message),
+                };
+            }
+            if let Ok(db) = &self.db {
+                self.data.ride_files = db.activity_file_totals().unwrap_or_default();
+            }
+        }
+
         let events: Vec<SyncEvent> = self.sync.events.try_iter().collect();
         for event in events {
             match event {
@@ -705,8 +790,65 @@ impl DashApp {
     // Activities
     // -----------------------------------------------------------------
 
+    /// One activity's route and charts, in place of the activity list.
+    fn ride(&mut self, ui: &mut egui::Ui) {
+        let Some(open) = &self.ride else { return };
+        let activity_id = open.activity_id;
+        let Some(activity) = self.data.activities.iter().find(|a| a.id == activity_id) else {
+            self.ride = None;
+            return;
+        };
+        let mut action = ride_view::Action::None;
+        match &open.status {
+            RideStatus::Ready(ride) => {
+                action = ride_view::show(ui, activity, ride, &mut self.ride_prefs, &mut self.power_model, self.units);
+            }
+            status => {
+                ui.horizontal(|ui| {
+                    if ui.button("← Activities").clicked() {
+                        action = ride_view::Action::Back;
+                    }
+                    ui.label(RichText::new(&activity.name).strong().size(16.0));
+                    ui.label(RichText::new(&activity.start_local).weak());
+                });
+                ui.add_space(12.0);
+                match status {
+                    RideStatus::Failed(message) => {
+                        ui.label(RichText::new("This activity's recording could not be shown.").color(WARN));
+                        ui.label(message);
+                        if ui.button("Try again").clicked() {
+                            action = ride_view::Action::DownloadAgain;
+                        }
+                    }
+                    _ => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Getting the recorded file…");
+                        });
+                    }
+                }
+            }
+        }
+        match action {
+            ride_view::Action::None => {}
+            ride_view::Action::Back => self.ride = None,
+            ride_view::Action::DownloadAgain => self.open_ride(activity_id, true),
+            ride_view::Action::ModelChanged => {
+                self.save_power_model();
+                if let Some(OpenRide { status: RideStatus::Ready(ride), .. }) = &mut self.ride {
+                    **ride = ride::analyse(ride.track.clone(), &self.power_model);
+                }
+            }
+        }
+    }
+
     fn activities(&mut self, ui: &mut egui::Ui) {
+        if self.ride.is_some() {
+            self.ride(ui);
+            return;
+        }
         let units = self.units;
+        let mut open_ride: Option<i64> = None;
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.activity_filter).hint_text("Filter by name, type or place").desired_width(260.0));
             ui.selectable_value(&mut self.activity_sport, None, "All");
@@ -743,6 +885,13 @@ impl DashApp {
                     ui.label(RichText::new(&activity.start_local).weak());
                     if let Some(place) = &activity.location {
                         ui.label(RichText::new(place).weak());
+                    }
+                    if ui
+                        .button("View ride")
+                        .on_hover_text("The route and second-by-second charts, from the activity's recorded file. Double-clicking the row does the same.")
+                        .clicked()
+                    {
+                        open_ride = Some(activity.id);
                     }
                 });
                 let field = |label: &str, value: Option<String>| value.map(|value| (label.to_string(), value));
@@ -837,13 +986,20 @@ impl DashApp {
                             ui.label(text.unwrap_or_else(dash));
                         });
                     }
-                    if row.response().clicked() {
+                    let response = row.response();
+                    if response.double_clicked() {
+                        open_ride = Some(activity.id);
+                    } else if response.clicked() {
                         clicked = Some(activity.id);
                     }
                 });
             });
         if let Some(id) = clicked {
             self.selected_activity = if self.selected_activity == Some(id) { None } else { Some(id) };
+        }
+        if let Some(id) = open_ride {
+            self.selected_activity = Some(id);
+            self.open_ride(id, false);
         }
     }
 
@@ -940,6 +1096,15 @@ impl DashApp {
                         ui.end_row();
                     }
                 });
+                let (files, bytes) = self.data.ride_files;
+                if files > 0 {
+                    ui.label(format!(
+                        "Recorded files for {} {} are stored ({:.1} MB), downloaded when you first open a ride.",
+                        thousands(files),
+                        if files == 1 { "activity" } else { "activities" },
+                        bytes as f64 / 1_048_576.0
+                    ));
+                }
                 ui.label(RichText::new("It is a normal SQLite file. Every response from Garmin is also kept as-is in the `raw` table.").weak());
             }
         }

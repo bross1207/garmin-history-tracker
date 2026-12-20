@@ -128,7 +128,12 @@ impl Db {
                  fetched_at INTEGER NOT NULL,
                  PRIMARY KEY (kind, key)
              );
-             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS activity_files (
+                 activity_id INTEGER PRIMARY KEY,
+                 fit BLOB NOT NULL,
+                 fetched_at INTEGER NOT NULL
+             );",
         )
         .map_err(err)?;
         let mut db = Db { conn };
@@ -282,6 +287,33 @@ impl Db {
         self.conn
             .execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)", params![key, value])
             .map(|_| ())
+            .map_err(err)
+    }
+
+    /// The recorded file of an activity (FIT format), if it has been downloaded.
+    pub fn activity_file(&self, activity_id: i64) -> DbResult<Option<Vec<u8>>> {
+        self.conn
+            .query_row("SELECT fit FROM activity_files WHERE activity_id = ?1", [activity_id], |row| row.get(0))
+            .optional()
+            .map_err(err)
+    }
+
+    pub fn store_activity_file(&self, activity_id: i64, fit: &[u8]) -> DbResult<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO activity_files (activity_id, fit, fetched_at) VALUES (?1, ?2, ?3)",
+                params![activity_id, fit, chrono::Utc::now().timestamp()],
+            )
+            .map(|_| ())
+            .map_err(err)
+    }
+
+    /// How many activity files are stored, and their total size in bytes.
+    pub fn activity_file_totals(&self) -> DbResult<(i64, i64)> {
+        self.conn
+            .query_row("SELECT COUNT(*), COALESCE(SUM(LENGTH(fit)), 0) FROM activity_files", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .map_err(err)
     }
 

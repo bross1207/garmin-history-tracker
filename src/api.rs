@@ -169,8 +169,18 @@ pub struct Api {
 struct Reply {
     status: u16,
     retry_after: Option<u64>,
-    body: String,
+    body: Vec<u8>,
 }
+
+impl Reply {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+/// The largest response accepted. Activity files for a very long ride with
+/// one-second recording are a few megabytes.
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
 impl Api {
     pub fn new(base: String, key: String) -> Api {
@@ -199,7 +209,7 @@ impl Api {
         self.requests += 1;
     }
 
-    fn send(&mut self, post: bool, url: &str, authorization: &str) -> Result<Reply, ApiError> {
+    fn send(&mut self, post: bool, url: &str, authorization: &str, accept: &str) -> Result<Reply, ApiError> {
         self.pace();
         let result = if post {
             self.agent
@@ -210,7 +220,7 @@ impl Api {
         } else {
             self.agent
                 .get(url)
-                .header("Accept", "application/json")
+                .header("Accept", accept)
                 .header("Authorization", authorization)
                 .call()
         };
@@ -221,7 +231,12 @@ impl Api {
             .get("retry-after")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse().ok());
-        let body = response.body_mut().read_to_string().map_err(|e| ApiError::Network(e.to_string()))?;
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BYTES)
+            .read_to_vec()
+            .map_err(|e| ApiError::Network(e.to_string()))?;
         Ok(Reply { status, retry_after, body })
     }
 
@@ -234,15 +249,16 @@ impl Api {
             }
         let url = format!("{}{TOKEN_PATH}", self.base);
         let authorization = format!("ApiKey {}", self.key);
-        let reply = self.send(true, &url, &authorization)?;
+        let reply = self.send(true, &url, &authorization, "*/*")?;
         match reply.status {
             200..=299 => {}
             401 | 403 => return Err(ApiError::KeyRejected(format!("HTTP {}", reply.status))),
             429 => return Err(ApiError::RateLimited),
-            status => return Err(ApiError::Http { status, body: reply.body }),
+            status => return Err(ApiError::Http { status, body: reply.text() }),
         }
         // Garmin answers with the bare token; accept JSON as well.
-        let text = reply.body.trim();
+        let body = reply.text();
+        let text = body.trim();
         let value = match serde_json::from_str::<Value>(text) {
             Ok(Value::String(token)) => token,
             Ok(json) => json["access_token"]
@@ -269,20 +285,34 @@ impl Api {
             url.push(if index == 0 { '?' } else { '&' });
             url.push_str(&format!("{name}={value}"));
         }
+        match self.request(&url, "application/json")? {
+            None => Ok(Value::Null),
+            Some(body) if body.iter().all(u8::is_ascii_whitespace) => Ok(Value::Null),
+            Some(body) => {
+                serde_json::from_slice(&body).map_err(|e| ApiError::BadResponse(format!("{path}: {e}")))
+            }
+        }
+    }
 
+    /// GETs `path` and returns the response as it came: used for activity
+    /// files, which are not JSON. `None` when Garmin has nothing there.
+    pub fn download(&mut self, path: &str) -> Result<Option<Vec<u8>>, ApiError> {
+        let url = format!("{}{path}", self.base);
+        Ok(self.request(&url, "*/*")?.filter(|body| !body.is_empty()))
+    }
+
+    /// One GET with the waiting and retrying every request gets. `None`
+    /// for a 204 or 404.
+    fn request(&mut self, url: &str, accept: &str) -> Result<Option<Vec<u8>>, ApiError> {
         let mut refreshed_token = false;
         let mut slow_downs = 0;
         let mut server_errors = 0;
         loop {
             let token = self.access_token()?;
-            let reply = self.send(false, &url, &format!("Bearer {token}"))?;
+            let reply = self.send(false, url, &format!("Bearer {token}"), accept)?;
             match reply.status {
-                200..=299 if reply.body.trim().is_empty() => return Ok(Value::Null),
-                200..=299 => {
-                    return serde_json::from_str(&reply.body)
-                        .map_err(|e| ApiError::BadResponse(format!("{path}: {e}")));
-                }
-                404 => return Ok(Value::Null),
+                204 | 404 => return Ok(None),
+                200..=299 => return Ok(Some(reply.body)),
                 401 if !refreshed_token => {
                     // The token may have been revoked early: get a fresh one once.
                     self.token = None;
@@ -298,7 +328,7 @@ impl Api {
                     server_errors += 1;
                     self.pause(3.0 * server_errors as f64);
                 }
-                status => return Err(ApiError::Http { status, body: reply.body }),
+                status => return Err(ApiError::Http { status, body: reply.text() }),
             }
         }
     }
@@ -398,6 +428,23 @@ mod tests {
         // The key itself is never sent with data requests.
         assert!(!data_request.contains("test-key-123"));
         assert!(requests.recv().unwrap().starts_with("GET /x HTTP/1.1"));
+    }
+
+    #[test]
+    fn downloads_come_back_as_they_were_sent() {
+        let (base, requests) = scripted_server(vec![
+            response("200 OK", "", TOKEN),
+            response("200 OK", "Content-Type: application/zip\r\n", "PK\u{3}\u{4}not json at all"),
+            response("404 Not Found", "", r#"{"message":"none"}"#),
+        ]);
+        let mut api = api(base);
+        let file = api.download("/download-service/files/activity/42").unwrap();
+        assert_eq!(file.as_deref(), Some(&b"PK\x03\x04not json at all"[..]));
+        assert_eq!(api.download("/download-service/files/activity/43").unwrap(), None);
+        let _token = requests.recv().unwrap();
+        let request = requests.recv().unwrap();
+        assert!(request.starts_with("GET /download-service/files/activity/42 HTTP/1.1"));
+        assert!(!request.contains("test-key-123"));
     }
 
     #[test]
